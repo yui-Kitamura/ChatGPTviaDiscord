@@ -24,6 +24,7 @@ import pro.eng.yui.app.viadiscord.data.local.ResponseSettings;
 import pro.eng.yui.app.viadiscord.data.remote.ChatGptException;
 import pro.eng.yui.app.viadiscord.data.remote.ChatGptSession;
 import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport;
+import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport.ReplyVerdict;
 import pro.eng.yui.app.viadiscord.discord.AiAccess;
 import pro.eng.yui.app.viadiscord.discord.AiAccessTest;
 import pro.eng.yui.app.viadiscord.discord.AttachmentHttpFixture;
@@ -119,7 +120,7 @@ class AiConversationTest {
         assertTrue(sent.contains("転送元の投稿"));
         assertFalse(sent.contains("obsolete-role-snapshot"));
         assertFalse(sent.contains("obsolete-answer"));
-        verify(transport).approveReply(anyString(), anyString(), anyString(), argThat(
+        verify(transport).reviewReply(anyString(), anyString(), anyString(), argThat(
             turns -> turns.size() == 2 && turns.getFirst().equals(captured.get().getFirst())
         ));
         String persisted = ChatGptAccounts.JSON.writeValueAsString(history.load(key));
@@ -150,7 +151,7 @@ class AiConversationTest {
 
     private static OpenAiTransport approvingTransport() throws Exception {
         var transport = mock(OpenAiTransport.class);
-        when(transport.approveReply(anyString(), anyString(), anyString(), anyList())).thenReturn(true);
+        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenReturn(ReplyVerdict.GO);
         return transport;
     }
 
@@ -161,8 +162,8 @@ class AiConversationTest {
         }
 
         @Override
-        public boolean approveReply(String token, String model, String instructions, List<Map<String, Object>> input) {
-            return true;
+        public ReplyVerdict reviewReply(String token, String model, String instructions, List<Map<String, Object>> input) {
+            return ReplyVerdict.GO;
         }
     }
 
@@ -337,12 +338,13 @@ class AiConversationTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.EnumSource(value = ResponseMode.class, names = { "QA", "THREAD" })
-    void unapprovedDraftIsNotPostedOrSaved(ResponseMode mode) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({ "QA, NO_GO, 5", "THREAD, NO_GO, 5", "QA, INVALID, 1" })
+    void unapprovedDraftIsNotPostedOrSaved(ResponseMode mode, ReplyVerdict verdict, int attempts) throws Exception {
         var transport = mock(OpenAiTransport.class);
         String draft = mode == ResponseMode.THREAD ? CharacterReplyTest.REPLY.replace("[4]", "[]") : "draft answer";
         when(transport.respond(anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)))
             .thenReturn(draft);
+        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenReturn(verdict);
         var h = event(USER, true, "reviewed", "incoming question");
         var settings = new ResponseSettings(directory.resolve("mode.properties"));
         settings.setMode(ChannelControlsTest.CHANNEL, mode);
@@ -354,7 +356,7 @@ class AiConversationTest {
                 new AiAccess(directory, ROLE), h.controls, session, transport, settings, history, "guide"
             )) {
                 ai.accept(h.messageEvent);
-                verify(transport, timeout(5000)).approveReply(
+                verify(transport, timeout(5000).times(attempts)).reviewReply(
                     anyString(),
                     anyString(),
                     argThat(guide -> guide.endsWith("#agents\nserver guidance\n") &&
@@ -365,6 +367,10 @@ class AiConversationTest {
                 ai.switchMode(h.guild, h.messageEvent.getChannel(), ResponseMode.QA).get(5, TimeUnit.SECONDS);
             }
         }
+        verify(transport, times(attempts)).respond(
+            anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)
+        );
+        verify(transport, times(attempts)).reviewReply(anyString(), anyString(), anyString(), anyList());
         verify(h.message, never()).reply(anyString());
         String key = ChannelControlsTest.CHANNEL + "-" +
             UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -373,7 +379,7 @@ class AiConversationTest {
     }
 
     @Test
-    void discordReplyReachesProviderAndSentBodyIsSaved() throws Exception {
+    void onlyTheRegeneratedAndApprovedReplyIsSentAndSaved() throws Exception {
         var transport = approvingTransport();
         when(
             transport.respond(
@@ -383,15 +389,16 @@ class AiConversationTest {
                 anyList(),
                 any(OpenAiTransport.Progress.class)
             )
-        ).thenReturn("answer");
+        ).thenReturn("discarded draft", "answer");
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
             account(accounts);
             String mentioned = "323456789012345678", guestRole = "423456789012345678";
             var h = event(USER, true, "new", "これについて <@" + mentioned + ">");
-            when(transport.approveReply(anyString(), anyString(), anyString(), anyList())).thenAnswer(i -> {
+            when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenAnswer(i -> {
                 verify(h.message, never()).reply(anyString());
-                return true;
+                var candidate = i.<List<Map<String, Object>>>getArgument(3).getLast().get("content").toString();
+                return candidate.endsWith("answer") ? ReplyVerdict.GO : ReplyVerdict.NO_GO;
             });
             when(h.messageEvent.getChannel().getName()).thenReturn("相談");
             var guest = AiAccessTest.member(false, guestRole);
@@ -429,7 +436,7 @@ class AiConversationTest {
                 ai.accept(h.messageEvent);
                 assertTrue(done.await(5, TimeUnit.SECONDS));
             }
-            verify(transport)
+            verify(transport, times(2))
                     .respond(
                         anyString(),
                         anyString(),
@@ -460,6 +467,9 @@ class AiConversationTest {
                 "-" +
                 UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             assertEquals("answer", new ChatHistory(directory.resolve("history")).replyBody(key, "sent"));
+            assertFalse(history.load(key).turns.toString().contains("discarded draft"));
+            verify(h.message).reply("answer");
+            verify(h.message, never()).reply("discarded draft");
             assertTrue(history.load(key).turns.getFirst().get("content").toString().contains(":name:owner"));
             assertTrue(history.load(key).turns.getFirst().get("content").toString().contains(":role:" + guestRole));
             assertFalse(history.load(key).turns.toString().contains("bound owner biography"));
