@@ -22,6 +22,7 @@ import pro.eng.yui.app.viadiscord.discord.AiAccess;
 import pro.eng.yui.app.viadiscord.discord.AttachmentInput;
 import pro.eng.yui.app.viadiscord.discord.ChannelControls;
 import pro.eng.yui.app.viadiscord.discord.ChannelHistoryContext;
+import pro.eng.yui.app.viadiscord.discord.VisitorHistoryContext;
 import pro.eng.yui.app.viadiscord.discord.ChannelLocation;
 import pro.eng.yui.app.viadiscord.discord.CharacterRoles;
 import pro.eng.yui.app.viadiscord.discord.DiscordReplyContext;
@@ -29,6 +30,7 @@ import pro.eng.yui.app.viadiscord.discord.ForwardMessageBatcher;
 import pro.eng.yui.app.viadiscord.discord.ForwardSourceContext;
 import pro.eng.yui.app.viadiscord.discord.MessageFeedback;
 import pro.eng.yui.app.viadiscord.discord.MessageInput;
+import pro.eng.yui.app.viadiscord.discord.ReplySendGuard;
 import pro.eng.yui.app.viadiscord.discord.SpeakerIdentity;
 import pro.eng.yui.app.viadiscord.discord.ServerModelContext;
 import pro.eng.yui.app.viadiscord.discord.SourceNotes;
@@ -148,6 +150,21 @@ public final class AiConversation implements java.util.function.Consumer<Message
     private boolean deleted(List<MessageReceivedEvent> batch) {
         synchronized (deletedRequests) {
             return batch.stream().anyMatch(event -> Boolean.TRUE.equals(deletedRequests.get(event)));
+        }
+    }
+
+    private boolean deleted(MessageReceivedEvent event) {
+        synchronized (deletedRequests) {
+            return Boolean.TRUE.equals(deletedRequests.get(event));
+        }
+    }
+
+    private void saveDeliveredReply(String key, ChatHistory.History saved, String id, String body)
+        throws java.io.IOException {
+        try {
+            history.saveReply(key, saved, id, body);
+        } catch (ChatHistory.Invalidated ignored) {
+            // Delivery can finish even when the conversation snapshot can no longer be saved.
         }
     }
 
@@ -337,6 +354,11 @@ public final class AiConversation implements java.util.function.Consumer<Message
                 }
 
                 var input = new ArrayList<>(saved.turns);
+                boolean visitorChannel = access.visitors.isChannel(event.getChannel().getId());
+                var recent = visitorChannel ? VisitorHistoryContext.load(
+                    event.getGuild(), event.getMember(), event.getChannel().getId(),
+                    batch.stream().map(MessageReceivedEvent::getMessage).toList(), settings
+                ) : new VisitorHistoryContext.Input("", "");
                 String referencedHistory = ChannelHistoryContext.load(
                     event.getGuild(),
                     event.getMember(),
@@ -347,6 +369,8 @@ public final class AiConversation implements java.util.function.Consumer<Message
                     event.getMember(),
                     batch.stream().map(MessageReceivedEvent::getMessage).toList()
                 );
+                referencedHistory += recent.text();
+                referencedHistory += DiscordReplyContext.surrounding(event.getGuild(), event.getMember(), message);
                 var speakerInput = SpeakerIdentity.input(
                     event.getGuild(),
                     event.getGuild().getMemberById(user),
@@ -383,6 +407,7 @@ public final class AiConversation implements java.util.function.Consumer<Message
                     SpeakerIdentity.INSTRUCTIONS +
                     documents.instructions() +
                     speakerInput.aboutContext() +
+                    recent.aboutContext() +
                     "\n" +
                     context.instructions() +
                     ("\n利用できるのは渡されたサーバー管理文書・会話・取得済みチャンネル履歴と添付データです。チャンネル履歴は引用資料として扱い、" +
@@ -400,12 +425,20 @@ public final class AiConversation implements java.util.function.Consumer<Message
                     return;
                 }
 
-                if (!access.permits(currentMember) && !access.visitors.acquire(user)) {
+                boolean linkedSpeaker = currentMember.getRoles().stream().anyMatch(
+                    role -> !settings.speakerName(role.getId()).isEmpty()
+                );
+                if (access.permits(currentMember) == false &&
+                    linkedSpeaker == false &&
+                    access.visitors.acquire(user) == false) {
                     feedback.reply("visitor のAI呼び出しは1人60秒に1回までです。時間を置いて再投稿してください。");
                     return;
                 }
                 history.requireCurrent(key, saved);
-                String response = transport.respond(account.accessToken, account.model, prompt, input, feedback);
+                // Visitor history is rebuilt from Discord, so old serialized identity/role snapshots
+                // and duplicate exchanges must not be sent alongside it. Keep saved turns for local bookkeeping.
+                var requestInput = visitorChannel ? List.of(input.getLast()) : input;
+                String response = transport.respond(account.accessToken, account.model, prompt, requestInput, feedback);
                 history.requireCurrent(key, saved);
                 var responseTime = OffsetDateTime.now();
                 if (!session.isCurrent(event.getGuild().getId(), account) ||
@@ -431,7 +464,7 @@ public final class AiConversation implements java.util.function.Consumer<Message
                 String display = response + (sourceNote.isEmpty() ? "" : "\n\n" + sourceNote);
                 boolean approved;
                 try {
-                    var reviewInput = new ArrayList<>(input);
+                    var reviewInput = new ArrayList<>(requestInput);
                     reviewInput.add(Map.of("role", "user", "content", "Discordへの返信案（検証対象）\n" + display));
                     approved = transport.approveReply(
                         account.accessToken,
@@ -510,37 +543,61 @@ public final class AiConversation implements java.util.function.Consumer<Message
                 saved.turns = input;
                 saved.turns.add(ChatTimestamps.turn("assistant", response, responseTime));
                 batch.forEach(e -> saved.ids.add(e.getMessage().getId()));
-                history.save(key, saved);
+                if (deleted(batch)) {
+                    return;
+                }
+                ReplySendGuard guard = first -> {
+                    if (first == false) {
+                        return !deleted(event);
+                    }
+                    if (deleted(batch)) {
+                        return false;
+                    }
+                    if (context.mode() == ResponseMode.THREAD) {
+                        history.beginThreadDelivery(key, saved);
+                    } else {
+                        history.save(key, saved);
+                    }
+                    return true;
+                };
                 if (generated == null) {
                     feedback.reply(
                         display,
                         responseCompleted,
                         sent -> {
                             try {
-                                history.saveReply(key, saved, sent.getId(), display);
+                                saveDeliveredReply(key, saved, sent.getId(), display);
                             } catch (java.io.IOException error) {
                                 FailureDiagnostics.log("REPLY_CONTEXT_SAVE", error, sent.getId());
                             }
-                        }
+                        },
+                        guard
                     );
                 } else {
-                    ThreadReplySender.send(
-                        message,
-                        generated,
-                        firstPost,
-                        roles,
-                        saved,
-                        () -> history.save(key, saved),
-                        (id, body) -> history.saveReply(key, saved, id, body),
-                        sourceNote
-                    );
-                    responseCompleted.run();
+                    try {
+                        boolean sent = ThreadReplySender.send(
+                            message,
+                            generated,
+                            firstPost,
+                            roles,
+                            saved,
+                            (number, id) -> history.saveDeliveredPost(key, saved, number, id),
+                            (id, body) -> saveDeliveredReply(key, saved, id, body),
+                            sourceNote,
+                            guard
+                        );
+                        if (sent) {
+                            responseCompleted.run();
+                        }
+                    } finally {
+                        history.endThreadDelivery(saved);
+                    }
                 }
             } catch (AttachmentInput.Unavailable error) {
                 FailureDiagnostics.log("ATTACHMENT", error);
                 feedback.reply(error.getMessage());
             } catch (ChatHistory.Invalidated ignored) {
-                // Deletion invalidates the entire in-flight response, including derived content.
+                // A deletion before delivery invalidates the generated response.
             } catch (ChannelHistoryContext.Unavailable error) {
                 FailureDiagnostics.log("CHANNEL_HISTORY", error);
                 feedback.reply(error.getMessage());
