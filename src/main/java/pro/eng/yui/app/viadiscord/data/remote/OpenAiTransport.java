@@ -188,13 +188,21 @@ public class OpenAiTransport {
         }
     }
 
-    public boolean approveReply(
+    public enum ReplyVerdict {
+        GO, NO_GO, INVALID
+    }
+
+    public ReplyVerdict reviewReply(
         String token,
         String model,
         String instructions,
         List<Map<String, Object>> input
     ) throws IOException {
-        return "GO".equals(respondStream(token, model, instructions, input, Progress.NONE, true).strip());
+        return switch(respondStream(token, model, instructions, input, Progress.NONE, true).strip()) {
+            case "GO" -> ReplyVerdict.GO;
+            case "NO_GO" -> ReplyVerdict.NO_GO;
+            default -> ReplyVerdict.INVALID;
+        };
     }
 
     private String respondStream(

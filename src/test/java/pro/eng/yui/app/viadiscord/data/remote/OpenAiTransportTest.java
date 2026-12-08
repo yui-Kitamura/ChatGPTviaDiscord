@@ -88,8 +88,11 @@ class OpenAiTransportTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = { "GO", "NO_GO", "GO because it complies", "`GO`" })
-    void approvesOnlyAStandaloneGoWithoutWebTools(String verdict) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({
+        "GO, GO", "NO_GO, NO_GO", "GO because it complies, INVALID", "`GO`, INVALID", "NO_GO with reasons, INVALID"
+    })
+    void readsOnlyStandaloneVerdictsWithoutWebTools(String verdict, OpenAiTransport.ReplyVerdict expected)
+        throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         var request = new AtomicReference<com.fasterxml.jackson.databind.JsonNode>();
         server.createContext("/responses", e -> {
@@ -103,7 +106,7 @@ class OpenAiTransportTest {
         });
         server.start();
         try {
-            assertEquals("GO".equals(verdict), transport(server).approveReply("secret", "m", "review", List.of()));
+            assertEquals(expected, transport(server).reviewReply("secret", "m", "review", List.of()));
             assertTrue(request.get().path("tools").isEmpty());
             assertEquals("none", request.get().path("tool_choice").asText());
         } finally {
