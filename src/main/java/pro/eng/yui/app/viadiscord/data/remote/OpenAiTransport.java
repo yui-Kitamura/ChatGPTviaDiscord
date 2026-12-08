@@ -181,11 +181,20 @@ public class OpenAiTransport {
         Progress progress
     ) throws IOException {
         try {
-            return respondStream(token, model, instructions, history, progress);
+            return respondStream(token, model, instructions, history, progress, false);
         } catch (IOException | RuntimeException failure) {
             progress.failed();
             throw failure;
         }
+    }
+
+    public boolean approveReply(
+        String token,
+        String model,
+        String instructions,
+        List<Map<String, Object>> input
+    ) throws IOException {
+        return "GO".equals(respondStream(token, model, instructions, input, Progress.NONE, true).strip());
     }
 
     private String respondStream(
@@ -193,7 +202,8 @@ public class OpenAiTransport {
         String model,
         String instructions,
         List<Map<String, Object>> history,
-        Progress progress
+        Progress progress,
+        boolean review
     ) throws IOException {
         String payload = ChatGptAccounts.JSON.writeValueAsString(
             Map.of(
@@ -208,9 +218,9 @@ public class OpenAiTransport {
                 "stream",
                 true,
                 "tools",
-                List.of(Map.of("type", "web_search", "external_web_access", true)),
+                review ? List.of() : List.of(Map.of("type", "web_search", "external_web_access", true)),
                 "tool_choice",
-                "auto"
+                review ? "none" : "auto"
             )
         );
         var request = authorized(api.resolve("responses"), token).timeout(timeout).header(
@@ -306,6 +316,9 @@ public class OpenAiTransport {
                 }
                 if (!completed || text.isEmpty()) {
                     throw new ChatGptException("interrupted_stream", 200);
+                }
+                if(review && rejected) {
+                    throw new ChatGptException("reply_review_refused", 200);
                 }
 
                 outcome(token, model, "success");
