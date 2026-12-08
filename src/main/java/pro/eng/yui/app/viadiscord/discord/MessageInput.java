@@ -8,6 +8,8 @@ import net.dv8tion.jda.api.entities.Message;
  */
 public record MessageInput(String text, List<Message.Attachment> attachments) {
 
+    private static final String FORWARD_MARKER = "[転送メッセージ・引用資料]";
+
     static MessageInput from(Message message) {
         var text = new StringBuilder(message.getContentRaw());
         var attachments = new ArrayList<>(message.getAttachments());
@@ -22,11 +24,22 @@ public record MessageInput(String text, List<Message.Attachment> attachments) {
                 }
             }
             if (!forwarded.toString().isBlank() || !snapshot.getAttachments().isEmpty()) {
-                append(text, "[転送メッセージ・引用資料]\n" + forwarded);
+                append(text, FORWARD_MARKER + "\n" + forwarded);
             }
             attachments.addAll(snapshot.getAttachments());
         }
         return new MessageInput(text.toString(), List.copyOf(attachments));
+    }
+
+    public static boolean hasForwardQuote(Object content) {
+        if(content instanceof String text) {
+            return text.lines().anyMatch(FORWARD_MARKER::equals);
+        }
+        if(content instanceof List<?> parts) {
+            return parts.stream().anyMatch(part -> part instanceof Map<?, ?> fields &&
+                "input_text".equals(fields.get("type")) && hasForwardQuote(fields.get("text")));
+        }
+        return false;
     }
 
     public static MessageInput combine(List<Message> messages) {

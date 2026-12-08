@@ -205,7 +205,7 @@ final class MessageNeighborhoodContext {
         return post.getAuthor().isBot() || post.isWebhookMessage() || post.getApplicationIdLong() != 0;
     }
 
-    private static boolean canRead(GuildMessageChannel channel, Member member) {
+    static boolean canRead(GuildMessageChannel channel, Member member) {
         if (member == null || !member.hasPermission(channel, Permission.VIEW_CHANNEL, Permission.MESSAGE_HISTORY)) {
             return false;
         }
