@@ -69,7 +69,25 @@ class AiConversationTest {
             return null;
         }).when(h.reply).queue(any(), any());
         var plain = ChannelHistoryContextTest.post("1", "間のメンションなし発言", false);
-        VisitorHistoryContextTest.history(h.guild, h.messageEvent.getMember(), ChannelControlsTest.CHANNEL, "3", plain);
+        var forwarded = ChannelHistoryContextTest.post("2", "", false);
+        var source = new ForwardSourceContextTest();
+        source.source(ForwardSourceContextTest.post(100, "転送元の投稿"), List.of(), List.of());
+        String guildId = h.guild.getId();
+        var snapshot = MessageInputTest.snapshot("転送コピー");
+        when(source.ref.getGuildId()).thenReturn(guildId);
+        when(forwarded.getMessageSnapshots()).thenReturn(List.of(snapshot));
+        when(forwarded.getMessageReference()).thenReturn(source.ref);
+        var requester = h.messageEvent.getMember();
+        VisitorHistoryContextTest.history(h.guild, requester, ChannelControlsTest.CHANNEL, "3", forwarded, plain);
+        when(h.guild.getGuildChannelById("channel")).thenReturn(source.channel);
+        when(source.bot.hasPermission(
+            h.guild.getGuildChannelById(ChannelControlsTest.CHANNEL),
+            net.dv8tion.jda.api.Permission.VIEW_CHANNEL, net.dv8tion.jda.api.Permission.MESSAGE_HISTORY
+        )).thenReturn(true);
+        when(h.guild.getSelfMember()).thenReturn(source.bot);
+        when(requester.hasPermission(
+            source.channel, net.dv8tion.jda.api.Permission.VIEW_CHANNEL, net.dv8tion.jda.api.Permission.MESSAGE_HISTORY
+        )).thenReturn(true);
         var history = new ChatHistory(directory.resolve("history"));
         String key = ChannelControlsTest.CHANNEL + "-" +
             UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -97,12 +115,16 @@ class AiConversationTest {
         String sent = ChatGptAccounts.JSON.writeValueAsString(captured.get());
         assertTrue(sent.contains("間のメンションなし発言"));
         assertTrue(sent.contains("今回の依頼"));
+        assertTrue(sent.contains("転送コピー"));
+        assertTrue(sent.contains("転送元の投稿"));
         assertFalse(sent.contains("obsolete-role-snapshot"));
         assertFalse(sent.contains("obsolete-answer"));
         verify(transport).approveReply(anyString(), anyString(), anyString(), argThat(
             turns -> turns.size() == 2 && turns.getFirst().equals(captured.get().getFirst())
         ));
-        assertFalse(ChatGptAccounts.JSON.writeValueAsString(history.load(key)).contains("間のメンションなし発言"));
+        String persisted = ChatGptAccounts.JSON.writeValueAsString(history.load(key));
+        assertFalse(persisted.contains("間のメンションなし発言"));
+        assertFalse(persisted.contains("転送元の投稿"));
     }
 
     @Test
@@ -935,7 +957,7 @@ class AiConversationTest {
         "false, false, false", "true, false, false", "false, true, false",
         "false, false, true", "true, false, true", "false, true, true"
     })
-    void bundledForwardSourceContextReachesProviderButIsNotPersisted(
+    void bundledForwardSourceContextIsRefetchedWithCurrentPermissionsAndNotPersisted(
         boolean forwardFirst, boolean inlineNote, boolean omittedGuild
     ) throws Exception {
         var captured = new AtomicReference<List<Map<String, Object>>>();
@@ -962,7 +984,7 @@ class AiConversationTest {
         source.source(
             ForwardSourceContextTest.post(100, "元の資料"),
             List.of(ForwardSourceContextTest.post(99, "前の相談")),
-            List.of(ForwardSourceContextTest.post(101, "後の結論"))
+            List.of(ForwardSourceContextTest.post(101, "当初の結論"))
         );
         String guildId = note.guild.getId();
         when(source.ref.getGuildId()).thenReturn(omittedGuild ? "0" : guildId);
@@ -982,6 +1004,33 @@ class AiConversationTest {
                 net.dv8tion.jda.api.Permission.MESSAGE_HISTORY
             )
         ).thenReturn(true);
+        var follow = event(USER, true, "forward-follow-up", "その後は？");
+        var revoked = event(USER, true, "forward-revoked", "その前は？");
+        var destination = mock(net.dv8tion.jda.api.entities.channel.concrete.TextChannel.class);
+        var actualForward = inlineNote ? note.message : forwarded.message;
+        for(var post : inlineNote ? List.of(note.message) : List.of(note.message, forwarded.message)) {
+            when(post.getChannelId()).thenReturn(ChannelControlsTest.CHANNEL);
+            @SuppressWarnings("unchecked")
+            net.dv8tion.jda.api.requests.RestAction<Message> retrieve =
+                mock(net.dv8tion.jda.api.requests.RestAction.class, RETURNS_SELF);
+            when(destination.retrieveMessageById(post.getId())).thenReturn(retrieve);
+            when(retrieve.complete()).thenReturn(post);
+        }
+        when(source.bot.hasPermission(
+            destination, net.dv8tion.jda.api.Permission.VIEW_CHANNEL, net.dv8tion.jda.api.Permission.MESSAGE_HISTORY
+        )).thenReturn(true);
+        for(var next : List.of(follow, revoked)) {
+            when(next.guild.getGuildChannelById(ChannelControlsTest.CHANNEL)).thenReturn(destination);
+            when(next.guild.getGuildChannelById("channel")).thenReturn(source.channel);
+            when(next.guild.getSelfMember()).thenReturn(source.bot);
+            var member = next.messageEvent.getMember();
+            when(member.hasPermission(
+                destination, net.dv8tion.jda.api.Permission.VIEW_CHANNEL, net.dv8tion.jda.api.Permission.MESSAGE_HISTORY
+            )).thenReturn(true);
+            when(member.hasPermission(
+                source.channel, net.dv8tion.jda.api.Permission.VIEW_CHANNEL, net.dv8tion.jda.api.Permission.MESSAGE_HISTORY
+            )).thenReturn(next == follow);
+        }
         var done = new CountDownLatch(1);
         doAnswer(
             i -> {
@@ -989,6 +1038,10 @@ class AiConversationTest {
                 return null;
             }
         ).when(note.reply).queue(any(), any());
+        var followed = new CountDownLatch(1);
+        doAnswer(i -> { followed.countDown(); return null; }).when(follow.reply).queue(any(), any());
+        var revokedDone = new CountDownLatch(1);
+        doAnswer(i -> { revokedDone.countDown(); return null; }).when(revoked.reply).queue(any(), any());
         var history = new ChatHistory(directory.resolve("history"));
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
@@ -1010,26 +1063,51 @@ class AiConversationTest {
                     listener.onMessageReceived((forwardFirst ? note : forwarded).messageEvent);
                 }
                 assertTrue(done.await(5, TimeUnit.SECONDS));
+                String initial = ChatGptAccounts.JSON.writeValueAsString(captured.get());
+                assertTrue(initial.contains("説明して"));
+                assertTrue(initial.contains("転送コピー"));
+                assertTrue(initial.contains("前の相談"));
+                assertTrue(initial.contains("当初の結論"));
+
+                source.source(
+                    ForwardSourceContextTest.post(100, "元の資料"),
+                    List.of(ForwardSourceContextTest.post(99, "前の相談")),
+                    List.of(ForwardSourceContextTest.post(101, "編集後の結論"))
+                );
+                ai.accept(follow.messageEvent);
+                assertTrue(followed.await(5, TimeUnit.SECONDS));
+                String continuation = ChatGptAccounts.JSON.writeValueAsString(captured.get());
+                assertTrue(continuation.contains("転送コピー"));
+                assertTrue(continuation.contains("前の相談"));
+                assertTrue(continuation.contains("編集後の結論"));
+                assertFalse(continuation.contains("当初の結論"));
+                assertTrue(continuation.contains("message_id=" + actualForward.getId()));
+
+                clearInvocations(source.channel);
+                ai.accept(revoked.messageEvent);
+                assertTrue(revokedDone.await(5, TimeUnit.SECONDS));
+                String unavailable = ChatGptAccounts.JSON.writeValueAsString(captured.get());
+                assertTrue(unavailable.contains("転送コピー"));
+                assertTrue(unavailable.contains("未取得"));
+                assertFalse(unavailable.contains("前の相談"));
+                assertFalse(unavailable.contains("編集後の結論"));
+                verify(source.channel, never()).retrieveMessageById("100");
             }
         }
-        verify(transport).respond(
+        verify(transport, times(3)).respond(
             eq("access"),
             eq("chosen"),
             anyString(),
             anyList(),
             any(OpenAiTransport.Progress.class)
         );
-        String json = ChatGptAccounts.JSON.writeValueAsString(captured.get());
-        assertTrue(json.contains("説明して"));
-        assertTrue(json.contains("転送コピー"));
-        assertTrue(json.contains("前の相談"));
-        assertTrue(json.contains("後の結論"));
         String key = ChannelControlsTest.CHANNEL +
             "-" +
             UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         String persisted = ChatGptAccounts.JSON.writeValueAsString(history.load(key).turns);
         assertTrue(persisted.contains("転送コピー"));
         assertFalse(persisted.contains("前の相談"));
+        assertFalse(persisted.contains("編集後の結論"));
         verify(note.message).reply("answer");
     }
 
