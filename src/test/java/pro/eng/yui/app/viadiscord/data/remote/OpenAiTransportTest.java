@@ -87,6 +87,30 @@ class OpenAiTransportTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = { "GO", "NO_GO", "GO because it complies", "`GO`" })
+    void approvesOnlyAStandaloneGoWithoutWebTools(String verdict) throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var request = new AtomicReference<com.fasterxml.jackson.databind.JsonNode>();
+        server.createContext("/responses", e -> {
+            request.set(ChatGptAccounts.JSON.readTree(e.getRequestBody()));
+            byte[] data = ("data: " +
+                ChatGptAccounts.JSON.writeValueAsString(Map.of("type", "response.output_text.delta", "delta", verdict)) +
+                "\n\ndata: {\"type\":\"response.completed\"}\n\n").getBytes(StandardCharsets.UTF_8);
+            e.sendResponseHeaders(200, data.length);
+            e.getResponseBody().write(data);
+            e.close();
+        });
+        server.start();
+        try {
+            assertEquals("GO".equals(verdict), transport(server).approveReply("secret", "m", "review", List.of()));
+            assertTrue(request.get().path("tools").isEmpty());
+            assertEquals("none", request.get().path("tool_choice").asText());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @Test
     void reportsReceivingBeforeTheStreamCompletes() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
