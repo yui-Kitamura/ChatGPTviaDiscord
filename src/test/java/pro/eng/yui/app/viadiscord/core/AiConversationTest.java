@@ -338,44 +338,104 @@ class AiConversationTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({ "QA, NO_GO, 5", "THREAD, NO_GO, 5", "QA, INVALID, 1" })
-    void unapprovedDraftIsNotPostedOrSaved(ResponseMode mode, ReplyVerdict verdict, int attempts) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({
+        "QA, NO_GO, 4, 4, NO_GO",
+        "THREAD, NO_GO, 4, 4, NO_GO",
+        "QA, INVALID, 1, 1, FAIL",
+        "THREAD, INVALID, 1, 1, FAIL",
+        "QA, review-error, 2, 2, FAIL",
+        "THREAD, review-error, 2, 2, FAIL",
+        "QA, regeneration-error, 2, 1, FAIL",
+        "THREAD, regeneration-error, 2, 1, FAIL"
+    })
+    void sendsLatestDraftWithReviewStatus(
+        ResponseMode mode,
+        String scenario,
+        int attempts,
+        int reviews,
+        String status
+    ) throws Exception {
         var transport = mock(OpenAiTransport.class);
-        String draft = mode == ResponseMode.THREAD ? CharacterReplyTest.REPLY.replace("[4]", "[]") : "draft answer";
+        boolean thread = mode == ResponseMode.THREAD;
+        var generations = new AtomicInteger();
         when(transport.respond(anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)))
-            .thenReturn(draft);
-        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenReturn(verdict);
+            .thenAnswer(i -> {
+                int number = generations.incrementAndGet();
+                if(number == 2 && scenario.equals("regeneration-error")) {
+                    throw new java.io.IOException("generation failed");
+                }
+                String text = "返信案 " + number;
+                return thread ? CharacterReplyTest.REPLY.replace("[4]", "[]").replace("説明します。", text) : text;
+            });
+        var checks = new AtomicInteger();
+        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenAnswer(i -> {
+            int number = checks.incrementAndGet();
+            if(number == 2 && scenario.equals("review-error")) {
+                throw new java.io.IOException("review failed");
+            }
+            return scenario.equals("INVALID") ? ReplyVerdict.INVALID : ReplyVerdict.NO_GO;
+        });
         var h = event(USER, true, "reviewed", "incoming question");
+        var channel = h.messageEvent.getChannel();
+        when(h.message.getChannel()).thenReturn(channel);
+        var sent = mock(Message.class);
+        when(sent.getId()).thenReturn("sent");
+        var note = mock(Message.class);
+        when(note.getId()).thenReturn("note");
+        var postAction = mock(net.dv8tion.jda.api.requests.restaction.MessageCreateAction.class, RETURNS_SELF);
+        when(channel.sendMessage(anyString())).thenReturn(postAction);
+        when(postAction.complete()).thenReturn(sent, note);
+        doAnswer(i -> {
+            i.<java.util.function.Consumer<Message>>getArgument(0).accept(sent);
+            return null;
+        }).when(h.reply).queue(any(), any());
+
         var settings = new ResponseSettings(directory.resolve("mode.properties"));
         settings.setMode(ChannelControlsTest.CHANNEL, mode);
+        var gateway = mock(CharacterRoles.RoleGateway.class);
+        when(gateway.create("GvD: 案内人")).thenReturn("456789012345678901");
         var history = new ChatHistory(directory.resolve("history"));
         try(var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
             account(accounts);
             try(var ai = new AiConversation(
-                new AiAccess(directory, ROLE), h.controls, session, transport, settings, history, "guide"
+                new AiAccess(directory, ROLE), h.controls, session, transport, settings, history, "guide",
+                guild -> gateway
             )) {
                 ai.accept(h.messageEvent);
-                verify(transport, timeout(5000).times(attempts)).reviewReply(
-                    anyString(),
-                    anyString(),
-                    argThat(guide -> guide.endsWith("#agents\nserver guidance\n") &&
-                        guide.contains("server background") == false),
-                    argThat(turns -> turns.getFirst().get("content").toString().contains("incoming question") &&
-                        turns.getLast().get("content").toString().endsWith(draft))
-                );
-                ai.switchMode(h.guild, h.messageEvent.getChannel(), ResponseMode.QA).get(5, TimeUnit.SECONDS);
+                ai.switchMode(h.guild, channel, ResponseMode.QA).get(5, TimeUnit.SECONDS);
             }
         }
         verify(transport, times(attempts)).respond(
             anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)
         );
-        verify(transport, times(attempts)).reviewReply(anyString(), anyString(), anyString(), anyList());
-        verify(h.message, never()).reply(anyString());
+        verify(transport, times(reviews)).reviewReply(
+            anyString(),
+            anyString(),
+            argThat(guide -> guide.endsWith("#agents\nserver guidance\n") && guide.contains("server background") == false),
+            argThat(turns -> turns.getFirst().get("content").toString().contains("incoming question") &&
+                turns.getLast().get("content").toString().contains("返信案"))
+        );
+        String latestDraft = "返信案 " + reviews;
+        String statusNote = "#agents 適合検査: " + status;
+        if(thread) {
+            verify(h.reply).complete();
+            var delivery = inOrder(channel);
+            delivery.verify(channel).sendMessage(endsWith(latestDraft));
+            delivery.verify(channel).sendMessage(contains(statusNote));
+            verify(postAction, times(2)).complete();
+        } else {
+            verify(h.message).reply(argThat((CharSequence body) ->
+                body.toString().startsWith(latestDraft + "\n\n") && body.toString().contains(statusNote)
+            ));
+            verify(h.reply).queue(any(), any());
+        }
         String key = ChannelControlsTest.CHANNEL + "-" +
             UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        assertTrue(history.load(key).turns.isEmpty());
-        assertTrue(settings.characters().isEmpty());
+        var saved = history.load(key);
+        assertEquals(2, saved.turns.size());
+        assertTrue(saved.turns.getLast().get("content").toString().contains(latestDraft));
+        assertEquals(thread ? 3 : 1, saved.nextPost);
     }
 
     @Test
