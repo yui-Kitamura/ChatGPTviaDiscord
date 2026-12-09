@@ -63,7 +63,7 @@ public final class AiConversation implements java.util.function.Consumer<Message
 
     static final String RETRY_PREFIX = "gvd:thread-retry:";
     private static final long RETRY_TTL_MILLIS = TimeUnit.MINUTES.toMillis(15);
-    private static final int MAX_REPLY_ATTEMPTS = 5;
+    private static final int MAX_REPLY_RETRIES = 3;
     private final Map<String, RetryRequest> retries = new LinkedHashMap<>();
 
     private record RetryRequest(
@@ -463,25 +463,36 @@ public final class AiConversation implements java.util.function.Consumer<Message
                     feedback.reply("visitor のAI呼び出しは1人60秒に1回までです。時間を置いて再投稿してください。");
                     return;
                 }
-                history.requireCurrent(key, saved);
                 long firstPost = saved.nextPost;
-                String response, sourceNote, display;
-                CharacterReply generated;
+                String response = null, sourceNote = "";
+                CharacterReply generated = null;
                 ReplyVerdict verdict;
                 int attempt = 0;
                 do {
+                    history.requireCurrent(key, saved);
+                    if(replyPermitted(batch, event, account) == false) {
+                        return;
+                    }
                     String attemptPrompt = prompt;
                     if(attempt > 0) {
                         attemptPrompt += "\n前の返信案は送信前の検証で承認されませんでした。#agents の行動指針を読み直して、新しい返信案を作成してください。";
                     }
                     attempt++;
-                    response = transport.respond(account.accessToken, account.model, attemptPrompt, requestInput, feedback);
+                    try {
+                        response = transport.respond(account.accessToken, account.model, attemptPrompt, requestInput, feedback);
+                    } catch (java.io.IOException | RuntimeException error) {
+                        if(response == null) {
+                            throw error;
+                        }
+                        FailureDiagnostics.log("REPLY_REGENERATION", error);
+                        verdict = ReplyVerdict.INVALID;
+                        break;
+                    }
                     history.requireCurrent(key, saved);
                     if(replyPermitted(batch, event, account) == false) {
                         return;
                     }
 
-                    generated = null;
                     if(context.mode() == ResponseMode.THREAD) {
                         try {
                             generated = CharacterReply.parse(response, context, firstPost + 1);
@@ -493,22 +504,25 @@ public final class AiConversation implements java.util.function.Consumer<Message
                     }
 
                     sourceNote = feedback.sourceNote(generated == null ? response : SourceNotes.body(generated));
-                    display = response + (sourceNote.isEmpty() ? "" : "\n\n" + sourceNote);
+                    String display = response + (sourceNote.isEmpty() ? "" : "\n\n" + sourceNote);
                     try {
                         verdict = reviewReply(account, documents.agents(), requestInput, display);
                     } catch (java.io.IOException | RuntimeException error) {
                         FailureDiagnostics.log("REPLY_REVIEW", error);
-                        feedback.failed();
-                        return;
+                        verdict = ReplyVerdict.INVALID;
                     }
-                    history.requireCurrent(key, saved);
-                    if(replyPermitted(batch, event, account) == false) {
-                        return;
-                    }
-                } while(verdict == ReplyVerdict.NO_GO && attempt < MAX_REPLY_ATTEMPTS);
-                if(verdict != ReplyVerdict.GO) {
-                    feedback.failed();
+                } while(verdict == ReplyVerdict.NO_GO && attempt <= MAX_REPLY_RETRIES);
+                history.requireCurrent(key, saved);
+                if(replyPermitted(batch, event, account) == false) {
                     return;
+                }
+                String reviewNote = switch(verdict) {
+                    case GO -> "";
+                    case NO_GO -> "⚠️ #agents 適合検査: NO_GO（3回の再試行後も適合を確認できませんでした）";
+                    case INVALID -> "⚠️ #agents 適合検査: FAIL（判定を完了できませんでした）";
+                };
+                if(reviewNote.isEmpty() == false) {
+                    sourceNote += (sourceNote.isEmpty() ? "" : "\n\n") + reviewNote;
                 }
 
                 var responseTime = OffsetDateTime.now();
@@ -574,7 +588,7 @@ public final class AiConversation implements java.util.function.Consumer<Message
                     return true;
                 };
                 if (generated == null) {
-                    String deliveredBody = display;
+                    String deliveredBody = response + (sourceNote.isEmpty() ? "" : "\n\n" + sourceNote);
                     feedback.reply(
                         deliveredBody,
                         responseCompleted,
