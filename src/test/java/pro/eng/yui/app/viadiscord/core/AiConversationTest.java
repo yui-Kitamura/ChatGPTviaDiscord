@@ -24,6 +24,7 @@ import pro.eng.yui.app.viadiscord.data.local.ResponseSettings;
 import pro.eng.yui.app.viadiscord.data.remote.ChatGptException;
 import pro.eng.yui.app.viadiscord.data.remote.ChatGptSession;
 import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport;
+import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport.ReplyReview;
 import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport.ReplyVerdict;
 import pro.eng.yui.app.viadiscord.discord.AiAccess;
 import pro.eng.yui.app.viadiscord.discord.AiAccessTest;
@@ -151,7 +152,8 @@ class AiConversationTest {
 
     private static OpenAiTransport approvingTransport() throws Exception {
         var transport = mock(OpenAiTransport.class);
-        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenReturn(ReplyVerdict.GO);
+        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList()))
+            .thenReturn(new ReplyReview(ReplyVerdict.GO, ""));
         return transport;
     }
 
@@ -162,8 +164,8 @@ class AiConversationTest {
         }
 
         @Override
-        public ReplyVerdict reviewReply(String token, String model, String instructions, List<Map<String, Object>> input) {
-            return ReplyVerdict.GO;
+        public ReplyReview reviewReply(String token, String model, String instructions, List<Map<String, Object>> input) {
+            return new ReplyReview(ReplyVerdict.GO, "");
         }
     }
 
@@ -373,7 +375,9 @@ class AiConversationTest {
             if(number == 2 && scenario.equals("review-error")) {
                 throw new java.io.IOException("review failed");
             }
-            return scenario.equals("INVALID") ? ReplyVerdict.INVALID : ReplyVerdict.NO_GO;
+            return scenario.equals("INVALID")
+                ? new ReplyReview(ReplyVerdict.INVALID, "")
+                : new ReplyReview(ReplyVerdict.NO_GO, "理由 " + number);
         });
         var h = event(USER, true, "reviewed", "incoming question");
         var channel = h.messageEvent.getChannel();
@@ -406,13 +410,22 @@ class AiConversationTest {
                 ai.switchMode(h.guild, channel, ResponseMode.QA).get(5, TimeUnit.SECONDS);
             }
         }
+        var inputCaptor = org.mockito.ArgumentCaptor.<List<Map<String, Object>>>captor();
         verify(transport, times(attempts)).respond(
-            anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)
+            anyString(), anyString(), anyString(), inputCaptor.capture(), any(OpenAiTransport.Progress.class)
         );
+        var generationInputs = inputCaptor.getAllValues();
+        var initialInput = generationInputs.getFirst();
+        for(int i=1; i<generationInputs.size(); i++) {
+            var retryInput = generationInputs.get(i);
+            assertEquals(initialInput, retryInput.subList(0, retryInput.size() - 1));
+            assertEquals(Map.of("role", "user", "content", "検査メモ（NO_GO の理由）\n理由 " + i), retryInput.getLast());
+        }
         verify(transport, times(reviews)).reviewReply(
             anyString(),
             anyString(),
-            argThat(guide -> guide.endsWith("#agents\nserver guidance\n") && guide.contains("server background") == false),
+            argThat(guide -> guide.endsWith("#agents\nserver guidance\n") &&
+                guide.contains("server background") == false && guide.contains("具体的な理由")),
             argThat(turns -> turns.getFirst().get("content").toString().contains("incoming question") &&
                 turns.getLast().get("content").toString().contains("返信案"))
         );
@@ -435,6 +448,7 @@ class AiConversationTest {
         var saved = history.load(key);
         assertEquals(2, saved.turns.size());
         assertTrue(saved.turns.getLast().get("content").toString().contains(latestDraft));
+        assertFalse(saved.turns.toString().contains("検査メモ"));
         assertEquals(thread ? 3 : 1, saved.nextPost);
     }
 
@@ -458,7 +472,7 @@ class AiConversationTest {
             when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenAnswer(i -> {
                 verify(h.message, never()).reply(anyString());
                 var candidate = i.<List<Map<String, Object>>>getArgument(3).getLast().get("content").toString();
-                return candidate.endsWith("answer") ? ReplyVerdict.GO : ReplyVerdict.NO_GO;
+                return new ReplyReview(candidate.endsWith("answer") ? ReplyVerdict.GO : ReplyVerdict.NO_GO, "");
             });
             when(h.messageEvent.getChannel().getName()).thenReturn("相談");
             var guest = AiAccessTest.member(false, guestRole);

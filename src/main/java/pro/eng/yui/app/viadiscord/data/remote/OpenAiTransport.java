@@ -192,16 +192,19 @@ public class OpenAiTransport {
         GO, NO_GO, INVALID
     }
 
-    public ReplyVerdict reviewReply(
+    public record ReplyReview(ReplyVerdict verdict, String reason) {}
+
+    public ReplyReview reviewReply(
         String token,
         String model,
         String instructions,
         List<Map<String, Object>> input
     ) throws IOException {
-        return switch(respondStream(token, model, instructions, input, Progress.NONE, true).strip()) {
-            case "GO" -> ReplyVerdict.GO;
-            case "NO_GO" -> ReplyVerdict.NO_GO;
-            default -> ReplyVerdict.INVALID;
+        String[] lines = respondStream(token, model, instructions, input, Progress.NONE, true).strip().split("\\R", 2);
+        return switch(lines[0].stripTrailing()) {
+            case "GO" -> new ReplyReview(lines.length == 1 ? ReplyVerdict.GO : ReplyVerdict.INVALID, "");
+            case "NO_GO" -> new ReplyReview(ReplyVerdict.NO_GO, lines.length == 1 ? "" : lines[1].strip());
+            default -> new ReplyReview(ReplyVerdict.INVALID, "");
         };
     }
 
