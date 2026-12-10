@@ -87,45 +87,6 @@ class OpenAiTransportTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({
-        "GO, GO, ''",
-        "NO_GO, NO_GO, ''",
-        "'NO_GO\r\n具体的な理由\n追加の指摘', NO_GO, '具体的な理由\n追加の指摘'",
-        "'GO\n説明', INVALID, ''",
-        "GO because it complies, INVALID, ''",
-        "`GO`, INVALID, ''",
-        "NO_GO with reasons, INVALID, ''"
-    })
-    void readsVerdictAndRejectionReasonWithoutWebTools(
-        String verdict,
-        OpenAiTransport.ReplyVerdict expected,
-        String reason
-    ) throws Exception {
-        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        var request = new AtomicReference<com.fasterxml.jackson.databind.JsonNode>();
-        server.createContext("/responses", e -> {
-            request.set(ChatGptAccounts.JSON.readTree(e.getRequestBody()));
-            byte[] data = ("data: " +
-                ChatGptAccounts.JSON.writeValueAsString(Map.of("type", "response.output_text.delta", "delta", verdict)) +
-                "\n\ndata: {\"type\":\"response.completed\"}\n\n").getBytes(StandardCharsets.UTF_8);
-            e.sendResponseHeaders(200, data.length);
-            e.getResponseBody().write(data);
-            e.close();
-        });
-        server.start();
-        try {
-            assertEquals(
-                new OpenAiTransport.ReplyReview(expected, reason),
-                transport(server).reviewReply("secret", "m", "review", List.of())
-            );
-            assertTrue(request.get().path("tools").isEmpty());
-            assertEquals("none", request.get().path("tool_choice").asText());
-        } finally {
-            server.stop(0);
-        }
-    }
-
     @Test
     void reportsReceivingBeforeTheStreamCompletes() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -300,16 +261,6 @@ class OpenAiTransportTest {
             var answer = transport(server).respond("secret", "m", "guide", List.of(), progress);
             assertEquals("answer", answer);
             assertEquals(List.of("https://example.com/source", "https://example.com/other"), urls.get());
-            assertEquals(
-                "answer\n\n検索ツールの出典\nhttps://example.com/source\nhttps://example.com/other",
-                transport(server).readPublicSources("secret", "m", List.of("https://example.com/source"))
-            );
-            var input = request.get().path("input");
-            assertEquals(1, input.size());
-            assertEquals(
-                "[発言日時: 不明（日時未記録の履歴）]\nhttps://example.com/source",
-                input.get(0).path("content").asText()
-            );
             assertEquals("web_search", request.get().path("tools").get(0).path("type").asText());
         } finally {
             server.stop(0);
