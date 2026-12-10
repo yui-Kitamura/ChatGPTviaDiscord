@@ -381,6 +381,10 @@ class AiConversationTest {
         });
         var h = event(USER, true, "reviewed", "incoming question");
         var channel = h.messageEvent.getChannel();
+        var logChannel = mock(net.dv8tion.jda.api.entities.channel.concrete.TextChannel.class);
+        var logAction = mock(net.dv8tion.jda.api.requests.restaction.MessageCreateAction.class, RETURNS_SELF);
+        when(h.guild.getSystemChannel()).thenReturn(logChannel);
+        when(logChannel.sendMessage(anyString())).thenReturn(logAction);
         when(h.message.getChannel()).thenReturn(channel);
         var sent = mock(Message.class);
         when(sent.getId()).thenReturn("sent");
@@ -421,6 +425,21 @@ class AiConversationTest {
             assertEquals(initialInput, retryInput.subList(0, retryInput.size() - 1));
             assertEquals(Map.of("role", "user", "content", "検査メモ（NO_GO の理由）\n理由 " + i), retryInput.getLast());
         }
+        var logOrder = inOrder(logChannel, logAction, transport);
+        logOrder.verify(transport).respond(
+            anyString(), anyString(), anyString(), eq(initialInput), any(OpenAiTransport.Progress.class)
+        );
+        for(int retry=1; retry<attempts; retry++) {
+            logOrder.verify(logChannel).sendMessage(
+                "**#agents 適合検査: NO_GO（再生成 " + retry + "/3）**\n理由 " + retry
+            );
+            logOrder.verify(logAction).setAllowedMentions(List.of());
+            logOrder.verify(logAction).queue(isNull(), any());
+            logOrder.verify(transport).respond(
+                anyString(), anyString(), anyString(), eq(generationInputs.get(retry)), any(OpenAiTransport.Progress.class)
+            );
+        }
+        verifyNoMoreInteractions(logChannel, logAction);
         verify(transport, times(reviews)).reviewReply(
             anyString(),
             anyString(),
