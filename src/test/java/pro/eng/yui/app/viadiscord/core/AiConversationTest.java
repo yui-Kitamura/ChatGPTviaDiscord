@@ -122,7 +122,7 @@ class AiConversationTest {
         assertFalse(sent.contains("obsolete-role-snapshot"));
         assertFalse(sent.contains("obsolete-answer"));
         verify(transport).reviewReply(anyString(), anyString(), anyString(), argThat(
-            turns -> turns.size() == 2 && turns.getFirst().equals(captured.get().getFirst())
+            turns -> turns.size() == 3 && turns.getFirst().equals(captured.get().getFirst())
         ));
         String persisted = ChatGptAccounts.JSON.writeValueAsString(history.load(key));
         assertFalse(persisted.contains("間のメンションなし発言"));
@@ -400,6 +400,11 @@ class AiConversationTest {
 
         var settings = new ResponseSettings(directory.resolve("mode.properties"));
         settings.setMode(ChannelControlsTest.CHANNEL, mode);
+        String characterId = "556789012345678901";
+        settings.putCharacter(new CharacterSpec("進行役", "気軽な雑談を回す"), characterId);
+        var mentionedCharacter = mock(net.dv8tion.jda.api.entities.Role.class);
+        when(mentionedCharacter.getId()).thenReturn(characterId);
+        when(h.message.getMentions().getRoles()).thenReturn(List.of(mentionedCharacter));
         var gateway = mock(CharacterRoles.RoleGateway.class);
         when(gateway.create("GvD: 案内人")).thenReturn("456789012345678901");
         var history = new ChatHistory(directory.resolve("history"));
@@ -415,8 +420,9 @@ class AiConversationTest {
             }
         }
         var inputCaptor = org.mockito.ArgumentCaptor.<List<Map<String, Object>>>captor();
+        var promptCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(transport, times(attempts)).respond(
-            anyString(), anyString(), anyString(), inputCaptor.capture(), any(OpenAiTransport.Progress.class)
+            anyString(), anyString(), promptCaptor.capture(), inputCaptor.capture(), any(OpenAiTransport.Progress.class)
         );
         var generationInputs = inputCaptor.getAllValues();
         var initialInput = generationInputs.getFirst();
@@ -440,12 +446,22 @@ class AiConversationTest {
             );
         }
         verifyNoMoreInteractions(logChannel, logAction);
+        String generationContext = promptCaptor.getAllValues().getFirst();
+        assertTrue(generationContext.contains("server guidance"));
+        assertTrue(generationContext.contains("server background"));
+        assertTrue(generationContext.contains("気軽な雑談を回す"));
+        assertTrue(generationContext.contains("今回メンションされたキャラ名: [\"進行役\"]"));
+        assertEquals(thread, generationContext.contains("今回の先頭レス番号: 2"));
+        assertTrue(generationContext.contains(thread ? "気軽な雑談の場" : "qaモード。"));
         verify(transport, times(reviews)).reviewReply(
             anyString(),
             anyString(),
-            argThat(guide -> guide.endsWith("#agents\nserver guidance\n") &&
-                guide.contains("server background") == false && guide.contains("具体的な理由")),
-            argThat(turns -> turns.getFirst().get("content").toString().contains("incoming question") &&
+            argThat(guide -> guide.contains("その会話へ適用できる具体的な長さの制約") &&
+                guide.contains("投稿数やキャラ同士の掛け合いだけで冗長とみなさず") && guide.contains("具体的な理由")),
+            argThat(turns -> turns.subList(0, turns.size() - 2).equals(initialInput) &&
+                turns.get(turns.size() - 2).equals(Map.of(
+                    "role", "user", "content", "返信案の生成時に Bot が渡した前提\n" + generationContext
+                )) &&
                 turns.getLast().get("content").toString().contains("返信案"))
         );
         String latestDraft = "返信案 " + reviews;
