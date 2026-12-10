@@ -26,6 +26,10 @@ public final class MessageFeedback implements OpenAiTransport.Progress, AutoClos
         sources = List.copyOf(urls);
     }
 
+    public List<String> sources() {
+        return sources;
+    }
+
     public String sourceNote(String body) {
         return SourceNotes.format(sources, body);
     }

@@ -241,10 +241,11 @@ class OpenAiTransportTest {
     @Test
     void webToolEventsPreserveTextAndCollectOnlyValidCitationsAfterCompletion() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var request = new AtomicReference<com.fasterxml.jackson.databind.JsonNode>();
         server.createContext(
             "/responses",
             e -> {
-                e.getRequestBody().readAllBytes();
+                request.set(ChatGptAccounts.JSON.readTree(e.getRequestBody()));
                 var citation = Map.of(
                     "type",
                     "url_citation",
@@ -299,6 +300,17 @@ class OpenAiTransportTest {
             var answer = transport(server).respond("secret", "m", "guide", List.of(), progress);
             assertEquals("answer", answer);
             assertEquals(List.of("https://example.com/source", "https://example.com/other"), urls.get());
+            assertEquals(
+                "answer\n\n検索ツールの出典\nhttps://example.com/source\nhttps://example.com/other",
+                transport(server).readPublicSources("secret", "m", List.of("https://example.com/source"))
+            );
+            var input = request.get().path("input");
+            assertEquals(1, input.size());
+            assertEquals(
+                "[発言日時: 不明（日時未記録の履歴）]\nhttps://example.com/source",
+                input.get(0).path("content").asText()
+            );
+            assertEquals("web_search", request.get().path("tools").get(0).path("type").asText());
         } finally {
             server.stop(0);
         }

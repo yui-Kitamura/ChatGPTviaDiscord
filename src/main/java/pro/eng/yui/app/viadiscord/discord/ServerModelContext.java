@@ -38,18 +38,10 @@ public final class ServerModelContext {
     }
 
     public static String load(Guild guild) throws Unavailable {
-        return documents(guild).instructions();
-    }
-
-    public record Documents(String instructions, String agents) {
-    }
-
-    public static Documents documents(Guild guild) throws Unavailable {
         var result = new StringBuilder(
             "\nサーバー管理文書。#readme は背景、#agents は会話の行動指針、#lib は参照資料として扱う。" +
                 "同梱文書と異なる内容はサーバー管理文書を優先する。応答形式や利用可能なツールの制約は維持する。\n"
         );
-        String agents = "";
         for (String name : new String[] { "readme", "agents", "lib" }) {
             try {
                 var channels = guild.getTextChannelsByName(name, false);
@@ -59,9 +51,6 @@ public final class ServerModelContext {
 
                 var channel = channels.getFirst();
                 String document = document(channel, name);
-                if("agents".equals(name)) {
-                    agents = document;
-                }
                 result.append("\n--- #").append(name).append(" (channel_id=").append(channel.getId()).append(
                     ") ---\n"
                 ).append(document).append("--- 文書終わり ---\n");
@@ -72,7 +61,7 @@ public final class ServerModelContext {
                 throw new Unavailable(name, FailureDiagnostics.Reason.FETCH_FAILED, e);
             }
         }
-        return new Documents(result.toString(), agents);
+        return result.toString();
     }
 
     static String document(TextChannel channel, String label) throws Unavailable {

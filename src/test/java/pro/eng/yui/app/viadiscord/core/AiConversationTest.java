@@ -122,7 +122,7 @@ class AiConversationTest {
         assertFalse(sent.contains("obsolete-role-snapshot"));
         assertFalse(sent.contains("obsolete-answer"));
         verify(transport).reviewReply(anyString(), anyString(), anyString(), argThat(
-            turns -> turns.size() == 2 && turns.getFirst().equals(captured.get().getFirst())
+            turns -> turns.size() == 3 && turns.getFirst().equals(captured.get().getFirst())
         ));
         String persisted = ChatGptAccounts.JSON.writeValueAsString(history.load(key));
         assertFalse(persisted.contains("間のメンションなし発言"));
@@ -161,6 +161,11 @@ class AiConversationTest {
 
         ApprovingTransport() {
             super(Duration.ofSeconds(3));
+        }
+
+        @Override
+        public String readPublicSources(String token, String model, List<String> urls) {
+            return "";
         }
 
         @Override
@@ -400,6 +405,11 @@ class AiConversationTest {
 
         var settings = new ResponseSettings(directory.resolve("mode.properties"));
         settings.setMode(ChannelControlsTest.CHANNEL, mode);
+        String characterId = "556789012345678901";
+        settings.putCharacter(new CharacterSpec("進行役", "気軽な雑談を回す"), characterId);
+        var mentionedCharacter = mock(net.dv8tion.jda.api.entities.Role.class);
+        when(mentionedCharacter.getId()).thenReturn(characterId);
+        when(h.message.getMentions().getRoles()).thenReturn(List.of(mentionedCharacter));
         var gateway = mock(CharacterRoles.RoleGateway.class);
         when(gateway.create("GvD: 案内人")).thenReturn("456789012345678901");
         var history = new ChatHistory(directory.resolve("history"));
@@ -415,8 +425,9 @@ class AiConversationTest {
             }
         }
         var inputCaptor = org.mockito.ArgumentCaptor.<List<Map<String, Object>>>captor();
+        var promptCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(transport, times(attempts)).respond(
-            anyString(), anyString(), anyString(), inputCaptor.capture(), any(OpenAiTransport.Progress.class)
+            anyString(), anyString(), promptCaptor.capture(), inputCaptor.capture(), any(OpenAiTransport.Progress.class)
         );
         var generationInputs = inputCaptor.getAllValues();
         var initialInput = generationInputs.getFirst();
@@ -440,12 +451,22 @@ class AiConversationTest {
             );
         }
         verifyNoMoreInteractions(logChannel, logAction);
+        String generationContext = promptCaptor.getAllValues().getFirst();
+        assertTrue(generationContext.contains("server guidance"));
+        assertTrue(generationContext.contains("server background"));
+        assertTrue(generationContext.contains("気軽な雑談を回す"));
+        assertTrue(generationContext.contains("今回メンションされたキャラ名: [\"進行役\"]"));
+        assertEquals(thread, generationContext.contains("今回の先頭レス番号: 2"));
+        assertTrue(generationContext.contains(thread ? "気軽な雑談の場" : "qaモード。"));
         verify(transport, times(reviews)).reviewReply(
             anyString(),
             anyString(),
-            argThat(guide -> guide.endsWith("#agents\nserver guidance\n") &&
-                guide.contains("server background") == false && guide.contains("具体的な理由")),
-            argThat(turns -> turns.getFirst().get("content").toString().contains("incoming question") &&
+            argThat(guide -> guide.contains("その会話へ適用できる具体的な長さの制約") &&
+                guide.contains("投稿数やキャラ同士の掛け合いだけで冗長とみなさず") && guide.contains("具体的な理由")),
+            argThat(turns -> turns.subList(0, turns.size() - 2).equals(initialInput) &&
+                turns.get(turns.size() - 2).equals(Map.of(
+                    "role", "user", "content", "返信案の生成時に Bot が渡した前提\n" + generationContext
+                )) &&
                 turns.getLast().get("content").toString().contains("返信案"))
         );
         String latestDraft = "返信案 " + reviews;
@@ -474,6 +495,7 @@ class AiConversationTest {
     @Test
     void onlyTheRegeneratedAndApprovedReplyIsSentAndSaved() throws Exception {
         var transport = approvingTransport();
+        var generations = new AtomicInteger();
         when(
             transport.respond(
                 anyString(),
@@ -482,16 +504,24 @@ class AiConversationTest {
                 anyList(),
                 any(OpenAiTransport.Progress.class)
             )
-        ).thenReturn("discarded draft", "answer");
+        ).thenAnswer(call -> {
+            call.<OpenAiTransport.Progress>getArgument(4).sources(List.of("https://example.com/model-source"));
+            return generations.incrementAndGet() == 1 ? "discarded draft" : "answer";
+        });
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
             account(accounts);
             String mentioned = "323456789012345678", guestRole = "423456789012345678";
-            var h = event(USER, true, "new", "これについて <@" + mentioned + ">");
+            var h = event(USER, true, "new", "これについて <@" + mentioned + ">\nhttps://example.com/user-source");
+            var urls = List.of("https://example.com/model-source", "https://example.com/user-source");
+            when(transport.readPublicSources(anyString(), anyString(), eq(urls))).thenReturn("official source evidence");
             when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenAnswer(i -> {
                 verify(h.message, never()).reply(anyString());
-                var candidate = i.<List<Map<String, Object>>>getArgument(3).getLast().get("content").toString();
-                return new ReplyReview(candidate.endsWith("answer") ? ReplyVerdict.GO : ReplyVerdict.NO_GO, "");
+                var turns = i.<List<Map<String, Object>>>getArgument(3);
+                assertTrue(turns.get(turns.size() - 3).get("content").toString().contains("official source evidence"));
+                assertTrue(turns.get(turns.size() - 2).get("content").toString().contains("bound owner biography"));
+                var candidate = turns.getLast().get("content").toString();
+                return new ReplyReview(candidate.contains("\nanswer\n") ? ReplyVerdict.GO : ReplyVerdict.NO_GO, "");
             });
             when(h.messageEvent.getChannel().getName()).thenReturn("相談");
             var guest = AiAccessTest.member(false, guestRole);
@@ -559,9 +589,11 @@ class AiConversationTest {
             String key = ChannelControlsTest.CHANNEL +
                 "-" +
                 UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            assertEquals("answer", new ChatHistory(directory.resolve("history")).replyBody(key, "sent"));
+            verify(transport).readPublicSources(anyString(), anyString(), eq(urls));
+            String delivered = "answer\n\n出典:\nhttps://example.com/model-source";
+            assertEquals(delivered, new ChatHistory(directory.resolve("history")).replyBody(key, "sent"));
             assertFalse(history.load(key).turns.toString().contains("discarded draft"));
-            verify(h.message).reply("answer");
+            verify(h.message).reply(delivered);
             verify(h.message, never()).reply("discarded draft");
             assertTrue(history.load(key).turns.getFirst().get("content").toString().contains(":name:owner"));
             assertTrue(history.load(key).turns.getFirst().get("content").toString().contains(":role:" + guestRole));
