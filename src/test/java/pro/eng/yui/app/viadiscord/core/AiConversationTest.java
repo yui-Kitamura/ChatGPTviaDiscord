@@ -24,8 +24,6 @@ import pro.eng.yui.app.viadiscord.data.local.ResponseSettings;
 import pro.eng.yui.app.viadiscord.data.remote.ChatGptException;
 import pro.eng.yui.app.viadiscord.data.remote.ChatGptSession;
 import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport;
-import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport.ReplyReview;
-import pro.eng.yui.app.viadiscord.data.remote.OpenAiTransport.ReplyVerdict;
 import pro.eng.yui.app.viadiscord.discord.AiAccess;
 import pro.eng.yui.app.viadiscord.discord.AiAccessTest;
 import pro.eng.yui.app.viadiscord.discord.AttachmentHttpFixture;
@@ -58,7 +56,7 @@ class AiConversationTest {
     @Test
     void visitorChannelRebuildsProviderHistoryWithoutPersistingContextOrReusingOldIdentity() throws Exception {
         var captured = new AtomicReference<List<Map<String, Object>>>();
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(transport.respond(anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)))
                 .thenAnswer(i -> {
                     captured.set(List.copyOf(i.getArgument(3)));
@@ -121,9 +119,6 @@ class AiConversationTest {
         assertTrue(sent.contains("転送元の投稿"));
         assertFalse(sent.contains("obsolete-role-snapshot"));
         assertFalse(sent.contains("obsolete-answer"));
-        verify(transport).reviewReply(anyString(), anyString(), anyString(), argThat(
-            turns -> turns.size() == 3 && turns.getFirst().equals(captured.get().getFirst())
-        ));
         String persisted = ChatGptAccounts.JSON.writeValueAsString(history.load(key));
         assertFalse(persisted.contains("間のメンションなし発言"));
         assertFalse(persisted.contains("転送元の投稿"));
@@ -150,33 +145,9 @@ class AiConversationTest {
         verify(h.guild, never()).getGuildChannelById(anyString());
     }
 
-    private static OpenAiTransport approvingTransport() throws Exception {
-        var transport = mock(OpenAiTransport.class);
-        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList()))
-            .thenReturn(new ReplyReview(ReplyVerdict.GO, ""));
-        return transport;
-    }
-
-    private static class ApprovingTransport extends OpenAiTransport {
-
-        ApprovingTransport() {
-            super(Duration.ofSeconds(3));
-        }
-
-        @Override
-        public String readPublicSources(String token, String model, List<String> urls) {
-            return "";
-        }
-
-        @Override
-        public ReplyReview reviewReply(String token, String model, String instructions, List<Map<String, Object>> input) {
-            return new ReplyReview(ReplyVerdict.GO, "");
-        }
-    }
-
     @Test
     void deleteDuringGenerationDiscardsResponseAndNeverRestoresHistory() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         var active = new AtomicReference<AiConversation>();
         var called = new CountDownLatch(1);
         when(transport.respond(anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)))
@@ -208,7 +179,7 @@ class AiConversationTest {
 
     @Test
     void deletedPendingRequestIsNotSentToProvider() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         var h = event(USER, true, "pending", "private input");
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
@@ -241,7 +212,7 @@ class AiConversationTest {
         var channel = h.messageEvent.getChannel();
         when(h.message.getGuild()).thenReturn(h.guild);
         when(h.message.getChannel()).thenReturn(channel);
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(transport.respond(anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)))
                 .thenReturn(thread ? CharacterReplyTest.REPLY.replace("[4]", "[]") : "答".repeat(2500));
         var history = new ChatHistory(directory.resolve("history"));
@@ -344,158 +315,9 @@ class AiConversationTest {
         return h;
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({
-        "QA, NO_GO, 4, 4, NO_GO",
-        "THREAD, NO_GO, 4, 4, NO_GO",
-        "QA, INVALID, 1, 1, FAIL",
-        "THREAD, INVALID, 1, 1, FAIL",
-        "QA, review-error, 2, 2, FAIL",
-        "THREAD, review-error, 2, 2, FAIL",
-        "QA, regeneration-error, 2, 1, FAIL",
-        "THREAD, regeneration-error, 2, 1, FAIL"
-    })
-    void sendsLatestDraftWithReviewStatus(
-        ResponseMode mode,
-        String scenario,
-        int attempts,
-        int reviews,
-        String status
-    ) throws Exception {
-        var transport = mock(OpenAiTransport.class);
-        boolean thread = mode == ResponseMode.THREAD;
-        var generations = new AtomicInteger();
-        when(transport.respond(anyString(), anyString(), anyString(), anyList(), any(OpenAiTransport.Progress.class)))
-            .thenAnswer(i -> {
-                int number = generations.incrementAndGet();
-                if(number == 2 && scenario.equals("regeneration-error")) {
-                    throw new java.io.IOException("generation failed");
-                }
-                String text = "返信案 " + number;
-                return thread ? CharacterReplyTest.REPLY.replace("[4]", "[]").replace("説明します。", text) : text;
-            });
-        var checks = new AtomicInteger();
-        when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenAnswer(i -> {
-            int number = checks.incrementAndGet();
-            if(number == 2 && scenario.equals("review-error")) {
-                throw new java.io.IOException("review failed");
-            }
-            return scenario.equals("INVALID")
-                ? new ReplyReview(ReplyVerdict.INVALID, "")
-                : new ReplyReview(ReplyVerdict.NO_GO, "理由 " + number);
-        });
-        var h = event(USER, true, "reviewed", "incoming question");
-        var channel = h.messageEvent.getChannel();
-        var logChannel = mock(net.dv8tion.jda.api.entities.channel.concrete.TextChannel.class);
-        var logAction = mock(net.dv8tion.jda.api.requests.restaction.MessageCreateAction.class, RETURNS_SELF);
-        when(h.guild.getSystemChannel()).thenReturn(logChannel);
-        when(logChannel.sendMessage(anyString())).thenReturn(logAction);
-        when(h.message.getChannel()).thenReturn(channel);
-        var sent = mock(Message.class);
-        when(sent.getId()).thenReturn("sent");
-        var note = mock(Message.class);
-        when(note.getId()).thenReturn("note");
-        var postAction = mock(net.dv8tion.jda.api.requests.restaction.MessageCreateAction.class, RETURNS_SELF);
-        when(channel.sendMessage(anyString())).thenReturn(postAction);
-        when(postAction.complete()).thenReturn(sent, note);
-        doAnswer(i -> {
-            i.<java.util.function.Consumer<Message>>getArgument(0).accept(sent);
-            return null;
-        }).when(h.reply).queue(any(), any());
-
-        var settings = new ResponseSettings(directory.resolve("mode.properties"));
-        settings.setMode(ChannelControlsTest.CHANNEL, mode);
-        String characterId = "556789012345678901";
-        settings.putCharacter(new CharacterSpec("進行役", "気軽な雑談を回す"), characterId);
-        var mentionedCharacter = mock(net.dv8tion.jda.api.entities.Role.class);
-        when(mentionedCharacter.getId()).thenReturn(characterId);
-        when(h.message.getMentions().getRoles()).thenReturn(List.of(mentionedCharacter));
-        var gateway = mock(CharacterRoles.RoleGateway.class);
-        when(gateway.create("GvD: 案内人")).thenReturn("456789012345678901");
-        var history = new ChatHistory(directory.resolve("history"));
-        try(var accounts = new ChatGptAccounts(directory.resolve("auth"));
-            var session = new ChatGptSession(accounts, transport, 0)) {
-            account(accounts);
-            try(var ai = new AiConversation(
-                new AiAccess(directory, ROLE), h.controls, session, transport, settings, history, "guide",
-                guild -> gateway
-            )) {
-                ai.accept(h.messageEvent);
-                ai.switchMode(h.guild, channel, ResponseMode.QA).get(5, TimeUnit.SECONDS);
-            }
-        }
-        var inputCaptor = org.mockito.ArgumentCaptor.<List<Map<String, Object>>>captor();
-        var promptCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(transport, times(attempts)).respond(
-            anyString(), anyString(), promptCaptor.capture(), inputCaptor.capture(), any(OpenAiTransport.Progress.class)
-        );
-        var generationInputs = inputCaptor.getAllValues();
-        var initialInput = generationInputs.getFirst();
-        for(int i=1; i<generationInputs.size(); i++) {
-            var retryInput = generationInputs.get(i);
-            assertEquals(initialInput, retryInput.subList(0, retryInput.size() - 1));
-            assertEquals(Map.of("role", "user", "content", "検査メモ（NO_GO の理由）\n理由 " + i), retryInput.getLast());
-        }
-        var logOrder = inOrder(logChannel, logAction, transport);
-        logOrder.verify(transport).respond(
-            anyString(), anyString(), anyString(), eq(initialInput), any(OpenAiTransport.Progress.class)
-        );
-        for(int retry=1; retry<attempts; retry++) {
-            logOrder.verify(logChannel).sendMessage(
-                "**#agents 適合検査: NO_GO（再生成 " + retry + "/3）**\n理由 " + retry
-            );
-            logOrder.verify(logAction).setAllowedMentions(List.of());
-            logOrder.verify(logAction).queue(isNull(), any());
-            logOrder.verify(transport).respond(
-                anyString(), anyString(), anyString(), eq(generationInputs.get(retry)), any(OpenAiTransport.Progress.class)
-            );
-        }
-        verifyNoMoreInteractions(logChannel, logAction);
-        String generationContext = promptCaptor.getAllValues().getFirst();
-        assertTrue(generationContext.contains("server guidance"));
-        assertTrue(generationContext.contains("server background"));
-        assertTrue(generationContext.contains("気軽な雑談を回す"));
-        assertTrue(generationContext.contains("今回メンションされたキャラ名: [\"進行役\"]"));
-        assertEquals(thread, generationContext.contains("今回の先頭レス番号: 2"));
-        assertTrue(generationContext.contains(thread ? "気軽な雑談の場" : "qaモード。"));
-        verify(transport, times(reviews)).reviewReply(
-            anyString(),
-            anyString(),
-            argThat(guide -> guide.contains("その会話へ適用できる具体的な長さの制約") &&
-                guide.contains("投稿数やキャラ同士の掛け合いだけで冗長とみなさず") && guide.contains("具体的な理由")),
-            argThat(turns -> turns.subList(0, turns.size() - 2).equals(initialInput) &&
-                turns.get(turns.size() - 2).equals(Map.of(
-                    "role", "user", "content", "返信案の生成時に Bot が渡した前提\n" + generationContext
-                )) &&
-                turns.getLast().get("content").toString().contains("返信案"))
-        );
-        String latestDraft = "返信案 " + reviews;
-        String statusNote = "#agents 適合検査: " + status;
-        if(thread) {
-            verify(h.reply).complete();
-            var delivery = inOrder(channel);
-            delivery.verify(channel).sendMessage(endsWith(latestDraft));
-            delivery.verify(channel).sendMessage(contains(statusNote));
-            verify(postAction, times(2)).complete();
-        } else {
-            verify(h.message).reply(argThat((CharSequence body) ->
-                body.toString().startsWith(latestDraft + "\n\n") && body.toString().contains(statusNote)
-            ));
-            verify(h.reply).queue(any(), any());
-        }
-        String key = ChannelControlsTest.CHANNEL + "-" +
-            UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        var saved = history.load(key);
-        assertEquals(2, saved.turns.size());
-        assertTrue(saved.turns.getLast().get("content").toString().contains(latestDraft));
-        assertFalse(saved.turns.toString().contains("検査メモ"));
-        assertEquals(thread ? 3 : 1, saved.nextPost);
-    }
-
     @Test
-    void onlyTheRegeneratedAndApprovedReplyIsSentAndSaved() throws Exception {
-        var transport = approvingTransport();
-        var generations = new AtomicInteger();
+    void sendsAndSavesGeneratedReplyWithSourcesAndSpeakerContext() throws Exception {
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -506,23 +328,13 @@ class AiConversationTest {
             )
         ).thenAnswer(call -> {
             call.<OpenAiTransport.Progress>getArgument(4).sources(List.of("https://example.com/model-source"));
-            return generations.incrementAndGet() == 1 ? "discarded draft" : "answer";
+            return "answer";
         });
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
             account(accounts);
             String mentioned = "323456789012345678", guestRole = "423456789012345678";
             var h = event(USER, true, "new", "これについて <@" + mentioned + ">\nhttps://example.com/user-source");
-            var urls = List.of("https://example.com/model-source", "https://example.com/user-source");
-            when(transport.readPublicSources(anyString(), anyString(), eq(urls))).thenReturn("official source evidence");
-            when(transport.reviewReply(anyString(), anyString(), anyString(), anyList())).thenAnswer(i -> {
-                verify(h.message, never()).reply(anyString());
-                var turns = i.<List<Map<String, Object>>>getArgument(3);
-                assertTrue(turns.get(turns.size() - 3).get("content").toString().contains("official source evidence"));
-                assertTrue(turns.get(turns.size() - 2).get("content").toString().contains("bound owner biography"));
-                var candidate = turns.getLast().get("content").toString();
-                return new ReplyReview(candidate.contains("\nanswer\n") ? ReplyVerdict.GO : ReplyVerdict.NO_GO, "");
-            });
             when(h.messageEvent.getChannel().getName()).thenReturn("相談");
             var guest = AiAccessTest.member(false, guestRole);
             when(h.guild.getMemberById(mentioned)).thenReturn(guest);
@@ -559,7 +371,7 @@ class AiConversationTest {
                 ai.accept(h.messageEvent);
                 assertTrue(done.await(5, TimeUnit.SECONDS));
             }
-            verify(transport, times(2))
+            verify(transport)
                     .respond(
                         anyString(),
                         anyString(),
@@ -589,12 +401,10 @@ class AiConversationTest {
             String key = ChannelControlsTest.CHANNEL +
                 "-" +
                 UUID.nameUUIDFromBytes("oaiapp_shared:owner".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            verify(transport).readPublicSources(anyString(), anyString(), eq(urls));
+            verifyNoMoreInteractions(transport);
             String delivered = "answer\n\n出典:\nhttps://example.com/model-source";
             assertEquals(delivered, new ChatHistory(directory.resolve("history")).replyBody(key, "sent"));
-            assertFalse(history.load(key).turns.toString().contains("discarded draft"));
             verify(h.message).reply(delivered);
-            verify(h.message, never()).reply("discarded draft");
             assertTrue(history.load(key).turns.getFirst().get("content").toString().contains(":name:owner"));
             assertTrue(history.load(key).turns.getFirst().get("content").toString().contains(":role:" + guestRole));
             assertFalse(history.load(key).turns.toString().contains("bound owner biography"));
@@ -604,7 +414,7 @@ class AiConversationTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({ "false,false", "false,true", "true,false", "true,true" })
     void skippedChannelMentionsCompleteAiResponse(boolean threadMode, boolean roleMention) throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -697,7 +507,7 @@ class AiConversationTest {
         boolean roleMention,
         boolean linkedSpeaker
     ) throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -832,7 +642,7 @@ class AiConversationTest {
         var calls = new AtomicInteger();
         var release = new CountDownLatch(1);
         var started = new CountDownLatch(1);
-        var transport = new ApprovingTransport() {
+        var transport = new OpenAiTransport(Duration.ofSeconds(3)) {
 
             @Override
             public String respond(
@@ -1029,7 +839,7 @@ class AiConversationTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = { false, true })
     void forwardedContentReachesProviderAndPersistedHistory(boolean attachmentOnly) throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -1096,7 +906,7 @@ class AiConversationTest {
         boolean forwardFirst, boolean inlineNote, boolean omittedGuild
     ) throws Exception {
         var captured = new AtomicReference<List<Map<String, Object>>>();
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -1249,7 +1059,7 @@ class AiConversationTest {
     @Test
     void replyNeighborhoodReachesProviderButIsNotPersisted() throws Exception {
         var captured = new AtomicReference<List<Map<String, Object>>>();
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -1360,7 +1170,7 @@ class AiConversationTest {
                 return null;
             }
         ).when(h.reply).queue(any(), any());
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -1405,7 +1215,7 @@ class AiConversationTest {
     @Test
     void separateForwardAndNoteBecomeOneTurnAndBothIdsPreventReprocessing() throws Exception {
         for (boolean forwardFirst : List.of(false, true)) {
-            var transport = approvingTransport();
+            var transport = mock(OpenAiTransport.class);
             var request = new AtomicReference<List<Map<String, Object>>>();
             when(
                 transport.respond(
@@ -1500,7 +1310,7 @@ class AiConversationTest {
 
     @Test
     void unreadableForwardDoesNotDiagnoseIntentOrCallProvider() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         var h = event(USER, true, "empty", "");
         when(h.message.getMessageSnapshots()).thenReturn(List.of(MessageInputTest.snapshot("")));
         var done = new CountDownLatch(1);
@@ -1539,7 +1349,7 @@ class AiConversationTest {
 
     @Test
     void modeSwitchStartsAtOneAndQaDoesNotGenerate() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -1611,7 +1421,7 @@ class AiConversationTest {
 
     @Test
     void qaReadsBackTitleWithoutCallingAiOrLoadingAnAccount() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         var h = event(USER, true, "source", "question");
         try (var ai = new AiConversation(
             new AiAccess(directory, ROLE),
@@ -1637,7 +1447,7 @@ class AiConversationTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = { "chosen", "" })
     void specifiedTitleStartsWithBareMarkerWithoutCallingAi(String model) throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         var h = event(USER, true, "source", "question");
         var channel = h.messageEvent.getChannel();
         var action = mock(net.dv8tion.jda.api.requests.restaction.MessageCreateAction.class, RETURNS_SELF);
@@ -1685,7 +1495,7 @@ class AiConversationTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = { "overloaded", "io", "blank", "long" })
     void failedThreadTitleRestartsWithFixedFirstPost(String failure) throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         var response = when(
             transport.respond(
                 anyString(),
@@ -1765,7 +1575,7 @@ class AiConversationTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = { false, true })
     void failedFallbackSendOrSaveDoesNotResetExistingReferencesOrClaimSuccess(boolean failSave) throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -1833,7 +1643,7 @@ class AiConversationTest {
     void threadCreatesAndReusesRolesWithPersistentNumbersAndMentionContext() throws Exception {
         var calls = new AtomicInteger();
         var prompt = new AtomicReference<String>();
-        var transport = new ApprovingTransport() {
+        var transport = new OpenAiTransport(Duration.ofSeconds(3)) {
 
             @Override
             public String respond(
@@ -1973,7 +1783,7 @@ class AiConversationTest {
 
     @Test
     void failedRoleCreationDoesNotCommitAnswerOrAdvanceNumbers() throws Exception {
-        var transport = new ApprovingTransport() {
+        var transport = new OpenAiTransport(Duration.ofSeconds(3)) {
 
             @Override
             public String respond(
@@ -2035,7 +1845,7 @@ class AiConversationTest {
     void twoDiscordUsersUseSharedAccountAndConversationSurvivesReopen() throws Exception {
         var input = new AtomicReference<List<Map<String, Object>>>();
         var calls = new AtomicInteger();
-        var transport = new ApprovingTransport() {
+        var transport = new OpenAiTransport(Duration.ofSeconds(3)) {
 
             @Override
             public String respond(
@@ -2114,7 +1924,7 @@ class AiConversationTest {
 
     @Test
     void unauthorizedMemberNeverReadsBodyOrCallsProvider() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, new OpenAiTransport(Duration.ofSeconds(3)), 0)) {
             var h = event(USER, false, "1", "private");
@@ -2139,7 +1949,7 @@ class AiConversationTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = { "readme", "agents", "lib" })
     void missingServerDocumentNeverCallsModelOrSavesHistory(String channel) throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
             account(accounts);
@@ -2180,7 +1990,7 @@ class AiConversationTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = { false, true })
     void mentionedChannelHistoryReachesModelWithoutPersistingRawTranscript(boolean withAttachment) throws Exception {
         var captured = new AtomicReference<List<Map<String, Object>>>();
-        var transport = new ApprovingTransport() {
+        var transport = new OpenAiTransport(Duration.ofSeconds(3)) {
 
             @Override
             public String respond(
@@ -2260,7 +2070,7 @@ class AiConversationTest {
 
     @Test
     void inaccessibleMentionStopsBeforeModelAndHistorySave() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         try (var accounts = new ChatGptAccounts(directory.resolve("auth"));
             var session = new ChatGptSession(accounts, transport, 0)) {
             account(accounts);
@@ -2302,7 +2112,7 @@ class AiConversationTest {
 
     @Test
     void completionCounterOnlyAdvancesAfterSuccessfulAiDelivery() throws Exception {
-        var transport = new ApprovingTransport() {
+        var transport = new OpenAiTransport(Duration.ofSeconds(3)) {
 
             @Override
             public String respond(
@@ -2355,7 +2165,7 @@ class AiConversationTest {
 
     @Test
     void completeImageWithDifferentMetadataSizeReachesAi() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),
@@ -2441,7 +2251,7 @@ class AiConversationTest {
 
     @Test
     void attachmentFailureLogsSourceAndSizesBeforeReplyWithoutCallingAi() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         var h = event(USER, true, "1566000639157473370", "");
         var image = AttachmentInputTest.attachment("private-photo.jpg", "image/jpeg", new byte[] { 1, 2, 3 });
         when(image.getSize()).thenReturn(4);
@@ -2487,7 +2297,7 @@ class AiConversationTest {
 
     @Test
     void qaAttachmentOnlyPostReachesProviderAndDownloadFailureDoesNot() throws Exception {
-        var transport = approvingTransport();
+        var transport = mock(OpenAiTransport.class);
         when(
             transport.respond(
                 anyString(),

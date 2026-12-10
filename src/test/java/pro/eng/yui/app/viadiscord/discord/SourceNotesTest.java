@@ -11,20 +11,6 @@ class SourceNotesTest {
     static final String URL = "https://example.com/source", OTHER = "https://example.com/other";
 
     @Test
-    void publicLookupUsesDistinctHttpsUrlsWithoutCredentialsOrPrivateTargets() {
-        assertEquals(List.of(URL, OTHER), SourceNotes.publicLookupUrls("""
-            [公式](https://example.com/source#status)
-            https://example.com/source。
-            <https://example.com/other>
-            https://example.com/signed?token=opaque
-            https://user:secret@example.com/
-            https://192.168.1.1/status
-            https://vps.internal/status
-            https://discord.com/channels/100/200/300
-            """));
-    }
-
-    @Test
     void omitsUrlsAlreadyVisibleInPlainTextOrMarkdown() {
         for (String body : List.of(
             URL,
